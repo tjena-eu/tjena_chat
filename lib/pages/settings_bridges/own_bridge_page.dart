@@ -3,6 +3,7 @@
 
 import 'dart:async';
 
+import 'package:collection/collection.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:go_router/go_router.dart';
 import 'package:matrix/matrix.dart';
@@ -13,7 +14,8 @@ import '../../widgets/matrix.dart';
 import 'bridge_security_card.dart';
 
 /// Settings → Bridges → WhatsApp → "Which bridge": the shared tjena server
-/// bridge or the user's own bridge running in the tjena Bridge app at home.
+/// bridge, the user's own bridge running in the tjena Bridge app at home, or a
+/// family member's bridge they were added to.
 class OwnBridgePage extends StatefulWidget {
   const OwnBridgePage({super.key});
   @override
@@ -22,6 +24,7 @@ class OwnBridgePage extends StatefulWidget {
 
 class _OwnBridgePageState extends State<OwnBridgePage> {
   OwnBridgeStatus? _status;
+  List<OwnBridgeStatus> _shared = [];
   bool _loading = true;
   bool _busy = false;
   String? _error;
@@ -30,6 +33,15 @@ class _OwnBridgePageState extends State<OwnBridgePage> {
 
   Client get client => Matrix.of(context).client;
   WhatsAppBridgeConfig get cfg => WhatsAppBridgeConfig.of(client);
+
+  /// The personal bridge this page acts on: a family member's you use, else
+  /// your own.
+  OwnBridgeStatus? get _bridge => cfg.sharedBy != null
+      ? _shared.firstWhereOrNull(
+          (b) => b.slot == cfg.slot || b.botMxid == cfg.ownBot,
+        )
+      : _status;
+  bool get _usingShared => cfg.sharedBy != null;
 
   @override
   void initState() {
@@ -53,13 +65,20 @@ class _OwnBridgePageState extends State<OwnBridgePage> {
     if (!quiet) setState(() => _loading = true);
     try {
       final st = await PersonalBridgeApi.status(client, cfg.gateway);
+      var shared = <OwnBridgeStatus>[];
+      try {
+        shared = await PersonalBridgeApi.shared(client, cfg.gateway);
+      } catch (e) {
+        Logs().d('[OwnBridge] shared bridges: $e');
+      }
       if (!mounted) return;
       setState(() {
         _status = st;
+        _shared = shared;
         _error = null;
       });
       // Remember the bot as soon as the bridge exists (setup done on the other phone).
-      if (st != null && cfg.ownBot != st.botMxid) {
+      if (st != null && cfg.sharedBy == null && cfg.ownBot != st.botMxid) {
         await cfg.copyWith(ownBot: st.botMxid, slot: st.slot).save(client);
       }
     } catch (e) {
@@ -180,7 +199,7 @@ class _OwnBridgePageState extends State<OwnBridgePage> {
   }
 
   Future<void> _checkWhatsApp() => _guard(() async {
-    final bot = _status?.botMxid ?? cfg.ownBot;
+    final bot = _bridge?.botMxid ?? cfg.ownBot;
     if (bot == null) return;
     final room = await BridgeBotChat.dm(client, bot);
     final logins = BridgeBotChat.parseLogins(
@@ -188,16 +207,18 @@ class _OwnBridgePageState extends State<OwnBridgePage> {
     );
     setState(
       () => _waState = logins.isEmpty
-          ? 'not linked yet — link WhatsApp in the tjena Bridge app'
+          ? (_usingShared
+                ? 'not linked yet — tap "Link WhatsApp"'
+                : 'not linked yet — link WhatsApp in the tjena Bridge app')
           : logins.map((l) => '${l.id}: ${l.state}').join(', '),
     );
   });
 
   Future<void> _doublePuppet() async {
-    final bot = _status?.botMxid ?? cfg.ownBot;
+    final bot = _bridge?.botMxid ?? cfg.ownBot;
     if (bot == null) return;
     final pw = await _askPassword(
-      'Link WhatsApp in the bridge app first.\n\n'
+      '${_usingShared ? 'Link your WhatsApp first.' : 'Link WhatsApp in the bridge app first.'}\n\n'
       'Double puppeting lets your bridge show messages you send from WhatsApp as sent by you. '
       'tjena creates a separate session "$doublePuppetDeviceName" and hands it to your bridge in your '
       'encrypted chat with it. You can log that session out any time under Settings → Devices.',
@@ -226,18 +247,141 @@ class _OwnBridgePageState extends State<OwnBridgePage> {
     });
   }
 
+  /// A family member links their WhatsApp to the shared bridge themselves:
+  /// the bridge bot answers with a pairing code in the chat with it.
+  Future<void> _linkWhatsApp() async {
+    final bot = _bridge?.botMxid;
+    if (bot == null) return;
+    final ctrl = TextEditingController();
+    final number = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog.adaptive(
+        title: const Text('Link WhatsApp'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text(
+              'Your WhatsApp number in international format. The bridge answers with a pairing code '
+              'in your chat with it. Then in WhatsApp: Settings → Linked devices → Link a device → '
+              'Link with phone number instead, and enter the code.',
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: ctrl,
+              autofocus: true,
+              keyboardType: TextInputType.phone,
+              decoration: const InputDecoration(hintText: '+491701234567'),
+              onSubmitted: (v) => Navigator.pop(ctx, v),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, ctrl.text),
+            child: const Text('Get pairing code'),
+          ),
+        ],
+      ),
+    );
+    final n = number?.replaceAll(RegExp(r'[\s()-]'), '');
+    if (n == null || n.isEmpty || !mounted) return;
+    if (!RegExp(r'^\+\d{7,15}$').hasMatch(n)) {
+      setState(
+        () => _error =
+            'Enter your number in international format, e.g. +491701234567',
+      );
+      return;
+    }
+    await _guard(() async {
+      final room = await BridgeBotChat.dm(client, bot);
+      await room.sendTextEvent('login phone $n');
+      if (mounted) context.go('/rooms/${room.id}');
+    });
+  }
+
   // ---------------------------------------------------------------- switching
+
+  /// Use a family member's bridge for your WhatsApp.
+  Future<void> _useShared(OwnBridgeStatus b) async {
+    if (!b.connected) {
+      setState(
+        () => _error =
+            'The bridge of ${b.owner} is offline. Switching is possible once it is online.',
+      );
+      return;
+    }
+    final from = cfg.activeBot(client);
+    final fromName = from == WhatsAppBridgeConfig.serverBot(client)
+        ? 'the tjena server bridge'
+        : 'the bridge you use now';
+    final ok = await _confirm(
+      'Use the bridge of ${b.owner}?',
+      'Your WhatsApp is logged out of $fromName first, so no chat appears twice. Then link your '
+          'WhatsApp to the new bridge (Link WhatsApp).\n\n'
+          'Your WhatsApp messages are decrypted on ${b.owner}\'s bridge phone, and they as the bridge '
+          'admin can see your account there. Other family members can\'t.',
+    );
+    if (!ok) return;
+    await _guard(() async {
+      try {
+        await BridgeBotChat.logoutAll(client, from);
+      } catch (e) {
+        Logs().w('[OwnBridge] logout from old bridge failed', e);
+      }
+      await cfg
+          .copyWith(
+            mode: 'own',
+            ownBot: b.botMxid,
+            slot: b.slot,
+            sharedBy: b.owner,
+          )
+          .save(client);
+      await _offerArchive(from);
+      if (mounted) setState(() {});
+    });
+  }
+
+  /// Stop using a family member's bridge: back to the tjena server bridge.
+  Future<void> _leaveShared() async {
+    final bot = cfg.ownBot;
+    final ok = await _confirm(
+      'Stop using the bridge of ${cfg.sharedBy}?',
+      'Your WhatsApp is logged out of it. Then you use the tjena server bridge (or your own, '
+          'if you set one up) and link WhatsApp there.',
+    );
+    if (!ok) return;
+    await _guard(() async {
+      if (bot != null) {
+        try {
+          await BridgeBotChat.logoutAll(client, bot);
+        } catch (e) {
+          Logs().w('[OwnBridge] logout from shared bridge failed', e);
+        }
+      }
+      await cfg.copyWith(mode: 'server', clearOwn: true).save(client);
+      if (bot != null) await _offerArchive(bot);
+      await _refresh();
+    });
+  }
 
   Future<void> _switchTo(String mode) async {
     final serverBot = WhatsAppBridgeConfig.serverBot(client);
-    final ownBot = _status?.botMxid ?? cfg.ownBot;
+    final ownBot = _bridge?.botMxid ?? cfg.ownBot;
     if (mode == cfg.mode) return;
     if (mode == 'own') {
-      if (_status == null || ownBot == null) {
-        setState(() => _error = 'Set up your own bridge first.');
+      if (_bridge == null || ownBot == null) {
+        setState(
+          () => _error = _shared.isNotEmpty
+              ? 'Set up your own bridge first, or use a bridge shared with you (below).'
+              : 'Set up your own bridge first.',
+        );
         return;
       }
-      if (!_status!.connected) {
+      if (!_bridge!.connected) {
         setState(
           () => _error =
               'Your bridge is offline. Switching is possible once it is online.',
@@ -261,7 +405,7 @@ class _OwnBridgePageState extends State<OwnBridgePage> {
         }
       }
       await cfg
-          .copyWith(mode: mode, ownBot: ownBot, slot: _status?.slot)
+          .copyWith(mode: mode, ownBot: ownBot, slot: _bridge?.slot)
           .save(client);
       if (from != null) await _offerArchive(from);
       if (mounted) setState(() {});
@@ -344,8 +488,11 @@ class _OwnBridgePageState extends State<OwnBridgePage> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final st = _status;
+    final st = _bridge;
     final mode = cfg.mode;
+    final otherShared = _shared
+        .where((b) => !(_usingShared && b.slot == cfg.slot))
+        .toList();
     return Scaffold(
       appBar: AppBar(
         title: const Text('WhatsApp bridge'),
@@ -378,9 +525,15 @@ class _OwnBridgePageState extends State<OwnBridgePage> {
                 ),
                 RadioListTile<String>(
                   value: 'own',
-                  title: const Text('My own bridge'),
+                  title: Text(
+                    _usingShared
+                        ? 'Bridge of ${cfg.sharedBy}'
+                        : 'My own bridge',
+                  ),
                   subtitle: Text(
-                    st != null
+                    _usingShared
+                        ? 'Runs on their phone at home (${cfg.ownBot}). You chat and call with your own WhatsApp.'
+                        : st != null
                         ? 'Runs on your phone at home (${st.botMxid}). WhatsApp messages are only decrypted there.'
                         : 'Runs on a phone at home with the tjena Bridge app. Not set up yet.',
                   ),
@@ -390,7 +543,40 @@ class _OwnBridgePageState extends State<OwnBridgePage> {
           ),
           const Divider(height: 32),
           if (_loading) const LinearProgressIndicator(),
-          if (!_loading && st == null) ...[
+          if (otherShared.isNotEmpty) ...[
+            Text('Shared with you', style: theme.textTheme.titleMedium),
+            const SizedBox(height: 4),
+            const Text(
+              'A family member added you to their bridge. You can use it for your own WhatsApp.',
+            ),
+            for (final b in otherShared)
+              Card(
+                child: ListTile(
+                  leading: Icon(
+                    Icons.circle,
+                    size: 14,
+                    color: b.connected ? Colors.green : theme.colorScheme.error,
+                  ),
+                  title: Text('Bridge of ${b.owner}'),
+                  subtitle: Text(b.connected ? 'Online' : 'Offline'),
+                  trailing: FilledButton.tonal(
+                    onPressed: _busy ? null : () => _useShared(b),
+                    child: const Text('Use'),
+                  ),
+                ),
+              ),
+            const SizedBox(height: 16),
+          ],
+          if (_usingShared && st == null && !_loading) ...[
+            Text('The bridge of ${cfg.sharedBy} is no longer shared with you.'),
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              onPressed: _busy ? null : _leaveShared,
+              icon: const Icon(Icons.logout),
+              label: const Text('Stop using it'),
+            ),
+          ],
+          if (!_loading && _status == null && !_usingShared) ...[
             Text('Set up your own bridge', style: theme.textTheme.titleMedium),
             const SizedBox(height: 8),
             const Text(
@@ -408,7 +594,10 @@ class _OwnBridgePageState extends State<OwnBridgePage> {
             ),
           ],
           if (st != null) ...[
-            Text('Your bridge', style: theme.textTheme.titleMedium),
+            Text(
+              _usingShared ? 'Bridge of ${st.owner}' : 'Your bridge',
+              style: theme.textTheme.titleMedium,
+            ),
             Card(
               child: Column(
                 children: [
@@ -455,6 +644,12 @@ class _OwnBridgePageState extends State<OwnBridgePage> {
                   icon: const Icon(Icons.radar),
                   label: const Text('Check WhatsApp'),
                 ),
+                if (_usingShared)
+                  FilledButton.tonalIcon(
+                    onPressed: _busy || !st.connected ? null : _linkWhatsApp,
+                    icon: const Icon(Icons.link),
+                    label: const Text('Link WhatsApp'),
+                  ),
                 OutlinedButton.icon(
                   onPressed: _busy || !st.connected ? null : _doublePuppet,
                   icon: const Icon(Icons.person_pin_outlined),
@@ -473,11 +668,12 @@ class _OwnBridgePageState extends State<OwnBridgePage> {
                   icon: const Icon(Icons.forum_outlined),
                   label: const Text('Chat with bridge'),
                 ),
-                OutlinedButton.icon(
-                  onPressed: _busy ? null : _setup,
-                  icon: const Icon(Icons.qr_code_2),
-                  label: const Text('Pair a new bridge phone'),
-                ),
+                if (!_usingShared)
+                  OutlinedButton.icon(
+                    onPressed: _busy ? null : _setup,
+                    icon: const Icon(Icons.qr_code_2),
+                    label: const Text('Pair a new bridge phone'),
+                  ),
               ],
             ),
             const SizedBox(height: 8),
@@ -497,9 +693,11 @@ class _OwnBridgePageState extends State<OwnBridgePage> {
               style: TextButton.styleFrom(
                 foregroundColor: theme.colorScheme.error,
               ),
-              onPressed: _busy ? null : _remove,
-              icon: const Icon(Icons.delete_outline),
-              label: const Text('Remove my bridge'),
+              onPressed: _busy ? null : (_usingShared ? _leaveShared : _remove),
+              icon: Icon(_usingShared ? Icons.logout : Icons.delete_outline),
+              label: Text(
+                _usingShared ? 'Stop using this bridge' : 'Remove my bridge',
+              ),
             ),
           ],
           const Divider(height: 32),

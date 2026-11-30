@@ -65,10 +65,10 @@ class _WaCallPageState extends State<WaCallPage> {
     _syncProximity();
   }
 
-  /// Screen off near the ear, but not while video is shown.
+  /// Screen off near the ear, but not on speaker or while video is shown.
   void _syncProximity() {
     if (!PlatformInfos.isAndroid) return;
-    final want = !call.ended && !call.showsVideo;
+    final want = !call.ended && !call.showsVideo && !call.speaker;
     if (want == _proximity) return;
     _proximity = want;
     _callManager

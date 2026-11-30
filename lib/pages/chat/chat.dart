@@ -1737,6 +1737,8 @@ class ChatController extends State<ChatPageWithRoom>
     // WhatsApp chat of the user's own bridge: a real WhatsApp call through
     // the calls device on the bridge phone.
     if (WaCallService.callTarget(room) != null) {
+      // Connect to the bridge while the user picks voice or video.
+      WaCallService.start(room.client).prewarm();
       final type = await showModalActionPopup<CallType>(
         context: context,
         title: 'WhatsApp call',

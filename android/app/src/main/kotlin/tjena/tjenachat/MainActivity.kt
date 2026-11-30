@@ -122,7 +122,12 @@ class MainActivity : FlutterFragmentActivity() {
                         result.error("WAKELOCK_ERROR", e.message, null)
                     }
                 }
+                "callStarted" -> {
+                    OngoingCallService.start(this, call.argument<String>("title"))
+                    result.success(null)
+                }
                 "callEnded" -> {
+                    OngoingCallService.stop(this)
                     onCallEnded()
                     result.success(null)
                 }

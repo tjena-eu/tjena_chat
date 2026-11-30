@@ -20,9 +20,11 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:audio_session/audio_session.dart';
 import 'package:collection/collection.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:just_audio/just_audio.dart';
 import 'package:livekit_client/livekit_client.dart' as lk;
 import 'package:material_ui/material_ui.dart';
 import 'package:matrix/matrix.dart';
@@ -113,12 +115,20 @@ class WaCall extends ChangeNotifier {
 
   void changed() => notifyListeners();
 
+  /// Called on every phase change (call tones).
+  void Function(WaCallPhase from, WaCallPhase to)? onPhase;
+
   void _set(WaCallPhase p, {String? reason, String? error}) {
     if (_ended) return;
+    // Phases only go forward: a late "connecting" must not hide that the
+    // call is already active.
+    if (p.index < phase.index) return;
     if (p == WaCallPhase.active && phase != WaCallPhase.active) {
       activeSince = DateTime.now();
     }
+    final from = phase;
     phase = p;
+    if (from != p) onPhase?.call(from, p);
     if (reason != null) endReason = reason;
     if (error != null) this.error = error;
     if (p == WaCallPhase.ended) _ended = true;
@@ -395,8 +405,13 @@ class WaCallService {
     final done = _connecting = Completer<void>();
     try {
       final token = await PersonalBridgeApi.openIdToken(client);
+      // The bridge in use: your own, or a family member's you are on.
+      final cfg = WhatsAppBridgeConfig.of(client);
+      final slot = cfg.usesOwn && cfg.slot != null
+          ? '?slot=${Uri.encodeQueryComponent(cfg.slot!)}'
+          : '';
       final url =
-          '${_gateway.replaceFirst('https://', 'wss://').replaceFirst('http://', 'ws://')}/_tjena/call/v1/app';
+          '${_gateway.replaceFirst('https://', 'wss://').replaceFirst('http://', 'ws://')}/_tjena/call/v1/app$slot';
       final ws = await WebSocket.connect(
         url,
         headers: {'Authorization': 'Bearer openid:$token'},
@@ -688,27 +703,26 @@ class WaCallService {
       throw Exception('Another call is in progress');
     }
     current.value = call;
+    call.onPhase = (from, to) => _callSounds(call, from, to);
+    // Keeps the microphone working when the screen locks (Android silences
+    // apps in the background otherwise). Stopped by "callEnded".
+    if (Platform.isAndroid) {
+      _lockScreen
+          .invokeMethod<void>('callStarted', {'title': call.title})
+          .catchError((_) {});
+    }
     try {
+      // Independent steps run at the same time: the bridge connection, the
+      // TURN servers and the microphone.
+      final connected = _ensureConnected();
+      // Awaited below; this only keeps an early failure from being reported
+      // as unhandled while the other steps run.
+      unawaited(connected.catchError((_) {}));
+      final turnFuture = _iceServers();
       await _audioStart(call);
       await call.localRenderer.initialize();
       await call.remoteRenderer.initialize();
-      await _ensureConnected();
-      if (phoneOnline.value != true) {
-        throw Exception(
-          'Your bridge phone is not reachable. Check that calls are turned on in the tjena Bridge app.',
-        );
-      }
-      final turn = await _iceServers();
-      final pc = call.pc = await createPeerConnection({
-        'iceServers': turn,
-        'sdpSemantics': 'unified-plan',
-      });
-      pc.onConnectionState = (s) {
-        if (s == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
-          _end(call, reason: 'connection_failed');
-        }
-      };
-      final local = call.local = await navigator.mediaDevices.getUserMedia({
+      final micFuture = navigator.mediaDevices.getUserMedia({
         'audio': {
           'echoCancellation': true,
           'noiseSuppression': true,
@@ -716,6 +730,35 @@ class WaCallService {
         },
         'video': false,
       });
+      unawaited(micFuture.then((_) {}, onError: (_) {}));
+      try {
+        await connected;
+      } catch (_) {
+        unawaited(micFuture.then((m) => m.dispose(), onError: (_) {}));
+        rethrow;
+      }
+      if (phoneOnline.value != true) {
+        unawaited(micFuture.then((m) => m.dispose(), onError: (_) {}));
+        throw Exception(
+          'Your bridge phone is not reachable. Check that calls are turned on in the tjena Bridge app.',
+        );
+      }
+      final turn = await turnFuture;
+      final pc = call.pc = await createPeerConnection({
+        'iceServers': turn,
+        'sdpSemantics': 'unified-plan',
+      });
+      pc.onConnectionState = (s) {
+        if (s == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
+          _end(call, reason: 'connection_failed');
+        } else if (s ==
+            RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
+          // Android may switch the audio route when call audio starts:
+          // keep the speaker choice.
+          unawaited(setSpeaker(call, call.speaker));
+        }
+      };
+      final local = call.local = await micFuture;
       for (final t in local.getAudioTracks()) {
         await pc.addTrack(t, local);
       }
@@ -732,16 +775,25 @@ class WaCallService {
       };
       if (video) await _cameraOn(call);
       final offer = await pc.createOffer({});
+      // Don't wait for every candidate (an unreachable TURN address waits
+      // for its timeout): a relay candidate always connects, so send soon
+      // after the first one.
       final gathered = Completer<void>();
+      void finish() {
+        if (!gathered.isCompleted) gathered.complete();
+      }
+
       pc.onIceGatheringState = (s) {
-        if (s == RTCIceGatheringState.RTCIceGatheringStateComplete &&
-            !gathered.isCompleted) {
-          gathered.complete();
+        if (s == RTCIceGatheringState.RTCIceGatheringStateComplete) finish();
+      };
+      pc.onIceCandidate = (c) {
+        if ((c.candidate ?? '').contains(' typ relay')) {
+          Timer(const Duration(milliseconds: 250), finish);
         }
       };
       await pc.setLocalDescription(offer);
       await gathered.future.timeout(
-        const Duration(seconds: 6),
+        const Duration(seconds: 3),
         onTimeout: () {},
       );
       final desc = await pc.getLocalDescription();
@@ -768,8 +820,10 @@ class WaCallService {
       if (call.phase == WaCallPhase.starting) {
         call._set(call.outgoing ? WaCallPhase.calling : WaCallPhase.connecting);
       }
-      // Video calls use the loudspeaker, like on WhatsApp.
-      await setSpeaker(call, call.showsVideo);
+      _watchForAudio(call);
+      // Video calls use the loudspeaker, like on WhatsApp. Otherwise keep
+      // what the user chose while the call was starting.
+      if (call.showsVideo && !call.speaker) await setSpeaker(call, true);
     } catch (e) {
       Logs().w('[WaCall] call failed', e);
       _end(
@@ -781,10 +835,52 @@ class WaCallService {
     }
   }
 
+  List<Map<String, dynamic>>? _turn;
+  DateTime _turnUntil = DateTime(0);
+
+  /// Opens the bridge connection and fetches the TURN servers ahead of a
+  /// call (while the user picks voice or video), so the call starts faster.
+  void prewarm() {
+    unawaited(
+      _ensureConnected().then((_) => _scheduleIdleClose(), onError: (_) {}),
+    );
+    unawaited(_iceServers());
+  }
+
+  /// Fallback for the "active" state: once the call is answered, audio
+  /// arriving from the bridge phone means the call is connected, even if
+  /// the bridge's state message is late or missing.
+  void _watchForAudio(WaCall call) {
+    Timer.periodic(const Duration(seconds: 1), (t) async {
+      final pc = call.pc;
+      if (call.ended || pc == null || call.phase == WaCallPhase.active) {
+        t.cancel();
+        return;
+      }
+      if (call.phase != WaCallPhase.connecting) return;
+      try {
+        for (final r in await pc.getStats()) {
+          if (r.type == 'inbound-rtp' &&
+              (r.values['kind'] ?? r.values['mediaType']) == 'audio' &&
+              ((r.values['packetsReceived'] as num?) ?? 0) > 10) {
+            t.cancel();
+            call._set(WaCallPhase.active);
+            return;
+          }
+        }
+      } catch (_) {}
+    });
+  }
+
   Future<List<Map<String, dynamic>>> _iceServers() async {
+    final cached = _turn;
+    if (cached != null && DateTime.now().isBefore(_turnUntil)) return cached;
     try {
       final t = await client.getTurnServer();
-      return [
+      _turnUntil = DateTime.now().add(
+        Duration(seconds: (t.ttl ~/ 2).clamp(0, 3600)),
+      );
+      return _turn = [
         {
           'urls': t.uris.map((u) => u.toString()).toList(),
           'username': t.username,
@@ -798,6 +894,64 @@ class WaCallService {
           'urls': ['stun:stun.l.google.com:19302'],
         },
       ];
+    }
+  }
+
+  // ------------------------------------------------------------- call tones
+
+  AudioPlayer? _tones;
+
+  /// Plays call tones as call signalling, so they follow the call's audio
+  /// route (earpiece or speaker) instead of the media volume.
+  Future<AudioPlayer> _tonePlayer() async {
+    final existing = _tones;
+    if (existing != null) return existing;
+    final p = _tones = AudioPlayer(
+      handleInterruptions: false,
+      androidApplyAudioAttributes: false,
+      handleAudioSessionActivation: false,
+    );
+    if (Platform.isAndroid) {
+      await p.setAndroidAudioAttributes(
+        const AndroidAudioAttributes(
+          contentType: AndroidAudioContentType.sonification,
+          usage: AndroidAudioUsage.voiceCommunicationSignalling,
+        ),
+      );
+    }
+    return p;
+  }
+
+  /// Plays [asset] from assets/sounds (null: just stop the current tone).
+  Future<void> _tone(String? asset, {bool loop = false}) async {
+    if (_headless) return;
+    try {
+      final p = await _tonePlayer();
+      await p.stop();
+      if (asset == null) return;
+      await p.setAudioSource(AudioSource.asset('assets/sounds/$asset'));
+      await p.setLoopMode(loop ? LoopMode.all : LoopMode.off);
+      unawaited(p.play());
+    } catch (e) {
+      Logs().w('[WaCall] call tone', e);
+    }
+  }
+
+  /// Ringback while the other phone rings; a short tone and vibration when
+  /// the call connects and when it ends, so you notice without looking.
+  void _callSounds(WaCall call, WaCallPhase from, WaCallPhase to) {
+    switch (to) {
+      case WaCallPhase.ringing when call.outgoing:
+        unawaited(_tone('call_wait.mp3', loop: true));
+      case WaCallPhase.connecting:
+        unawaited(_tone(null));
+      case WaCallPhase.active:
+        HapticFeedback.mediumImpact();
+        unawaited(_tone('call_join.mp3'));
+      case WaCallPhase.ended:
+        HapticFeedback.mediumImpact();
+        unawaited(_tone(from == WaCallPhase.active ? 'call_leave.mp3' : null));
+      default:
     }
   }
 

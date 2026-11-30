@@ -87,7 +87,7 @@ class SettingsBridgesController extends State<SettingsBridges> {
   Future<void> _loadOwn() async {
     setState(() => ownLoading = true);
     try {
-      ownStatus = await PersonalBridgeApi.status(client, waConfig.gateway);
+      ownStatus = await PersonalBridgeApi.current(client, waConfig);
       ownError = null;
     } catch (e) {
       ownError = e.toString();

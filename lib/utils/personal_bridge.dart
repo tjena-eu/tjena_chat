@@ -22,12 +22,16 @@ const doublePuppetDeviceName = 'WhatsApp bridge double puppet (home)';
 /// Which WhatsApp bridge the user uses. Stored in account data so all of the
 /// user's devices agree.
 class WhatsAppBridgeConfig {
-  /// 'server' (shared tjena bridge) or 'own' (personal bridge at home).
+  /// 'server' (shared tjena bridge) or 'own' (personal bridge at home: your
+  /// own, or one a family member shared with you, see [sharedBy]).
   final String mode;
   final String? ownBot;
   final String? slot;
   final String gateway;
   final int offlineNotifyMinutes;
+
+  /// Owner of the personal bridge if it isn't yours (you are a member).
+  final String? sharedBy;
 
   const WhatsAppBridgeConfig({
     this.mode = 'server',
@@ -35,7 +39,10 @@ class WhatsAppBridgeConfig {
     this.slot,
     this.gateway = defaultBridgeGateway,
     this.offlineNotifyMinutes = 30,
+    this.sharedBy,
   });
+
+  bool get usesShared => usesOwn && sharedBy != null;
 
   bool get usesOwn => mode == 'own' && ownBot != null;
 
@@ -52,6 +59,7 @@ class WhatsAppBridgeConfig {
       slot: j['slot'] as String?,
       gateway: j['gateway'] as String? ?? defaultBridgeGateway,
       offlineNotifyMinutes: j['offline_notify_minutes'] as int? ?? 30,
+      sharedBy: j['shared_by'] as String?,
     );
   }
 
@@ -61,13 +69,16 @@ class WhatsAppBridgeConfig {
     String? slot,
     String? gateway,
     int? offlineNotifyMinutes,
+    String? sharedBy,
     bool clearOwn = false,
+    bool clearShared = false,
   }) => WhatsAppBridgeConfig(
     mode: mode ?? this.mode,
     ownBot: clearOwn ? null : ownBot ?? this.ownBot,
     slot: clearOwn ? null : slot ?? this.slot,
     gateway: gateway ?? this.gateway,
     offlineNotifyMinutes: offlineNotifyMinutes ?? this.offlineNotifyMinutes,
+    sharedBy: clearOwn || clearShared ? null : sharedBy ?? this.sharedBy,
   );
 
   Future<void> save(Client c) =>
@@ -77,12 +88,14 @@ class WhatsAppBridgeConfig {
         if (slot != null) 'slot': slot,
         'gateway': gateway,
         'offline_notify_minutes': offlineNotifyMinutes,
+        if (sharedBy != null) 'shared_by': sharedBy,
       });
 }
 
 class OwnBridgeStatus {
   final String slot;
   final String botMxid;
+  final String owner;
   final bool active;
   final bool connected;
   final DateTime? connectedSince;
@@ -92,6 +105,7 @@ class OwnBridgeStatus {
   OwnBridgeStatus.fromJson(Map<String, dynamic> j)
     : slot = j['slot'] as String? ?? '',
       botMxid = j['bot_mxid'] as String? ?? '',
+      owner = j['owner'] as String? ?? '',
       active = j['active'] == true,
       connected = j['connected'] == true,
       connectedSince = DateTime.tryParse(j['connected_since'] as String? ?? ''),
@@ -157,6 +171,37 @@ class PersonalBridgeApi {
     if (r.statusCode == 404) return null;
     if (r.statusCode != 200) _fail(r);
     return OwnBridgeStatus.fromJson(jsonDecode(r.body) as Map<String, dynamic>);
+  }
+
+  /// Personal bridges of others you are a member of (family).
+  static Future<List<OwnBridgeStatus>> shared(Client c, String gateway) async {
+    final r = await http
+        .get(
+          Uri.parse('${_trim(gateway)}/provision/v1/shared'),
+          headers: {'Authorization': 'Bearer openid:${await _openId(c)}'},
+        )
+        .timeout(const Duration(seconds: 20));
+    if (r.statusCode == 404) return []; // older gateway
+    if (r.statusCode != 200) _fail(r);
+    final j = jsonDecode(r.body) as Map<String, dynamic>;
+    return ((j['bridges'] as List?) ?? [])
+        .map(
+          (b) => OwnBridgeStatus.fromJson((b as Map).cast<String, dynamic>()),
+        )
+        .toList();
+  }
+
+  /// The personal bridge in use or set up: a shared one if [cfg] says so,
+  /// else your own (null if none).
+  static Future<OwnBridgeStatus?> current(
+    Client c,
+    WhatsAppBridgeConfig cfg,
+  ) async {
+    if (cfg.sharedBy == null) return status(c, cfg.gateway);
+    final all = await shared(c, cfg.gateway);
+    return all.firstWhereOrNull(
+      (b) => b.slot == cfg.slot || b.botMxid == cfg.ownBot,
+    );
   }
 
   /// Removes the bridge on the server (instant, no restart needed).
@@ -559,7 +604,11 @@ class RoomBridgeInfo {
   String describe(Client c) {
     final cfg = WhatsAppBridgeConfig.of(c);
     final name = protocol ?? 'Bridge';
-    if (cfg.ownBot == bridgeBot) return '$name · your own bridge (home)';
+    if (cfg.ownBot == bridgeBot) {
+      return cfg.sharedBy != null
+          ? '$name · bridge of ${cfg.sharedBy}'
+          : '$name · your own bridge (home)';
+    }
     if (bridgeBot == WhatsAppBridgeConfig.serverBot(c))
       return '$name · tjena server bridge';
     return '$name · $bridgeBot';
@@ -697,7 +746,7 @@ class PersonalBridgeMonitor {
       return;
     }
     try {
-      final st = await PersonalBridgeApi.status(client, cfg.gateway);
+      final st = await PersonalBridgeApi.current(client, cfg);
       status.value = st;
       if (st == null) return;
       final off = st.offlineFor;
@@ -706,14 +755,14 @@ class PersonalBridgeMonitor {
       } else if (off.inMinutes >= cfg.offlineNotifyMinutes &&
           !_notifiedThisOutage) {
         _notifiedThisOutage = true;
-        await _notify(off);
+        await _notify(off, cfg.sharedBy);
       }
     } catch (e) {
       Logs().d('[PersonalBridge] status check failed: $e');
     }
   }
 
-  Future<void> _notify(Duration off) async {
+  Future<void> _notify(Duration off, String? sharedBy) async {
     if (kIsWeb) return;
     final plugin = FlutterLocalNotificationsPlugin();
     final android = plugin
@@ -732,9 +781,11 @@ class PersonalBridgeMonitor {
     await plugin.show(
       id: 'own_bridge_offline'.hashCode,
       title: 'Your WhatsApp bridge is offline',
-      body:
-          'The bridge at home has been offline for $since. Messages you send are delivered when it is back. '
-          'Check that the bridge phone has power and Wi-Fi.',
+      body: sharedBy != null
+          ? 'The bridge of $sharedBy has been offline for $since. Messages you send are delivered when it is back. '
+                'Ask them to check the bridge phone.'
+          : 'The bridge at home has been offline for $since. Messages you send are delivered when it is back. '
+                'Check that the bridge phone has power and Wi-Fi.',
       notificationDetails: const NotificationDetails(
         android: AndroidNotificationDetails(
           'own_bridge_status',
